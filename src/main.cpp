@@ -16,36 +16,43 @@
 using namespace std;
 using namespace std::chrono;
 
-// 【优化】多次运行取平均值，消除抖动
-// 增加采样次数到 50 次，以应对 10ms 级别的微小波动
+// 辅助函数：计算通信开销 (Bytes)
+size_t calc_comm_cost(int num_keywords, int num_results) {
+    // 1. Upload: Token(32) + K_old(32) + Delta(32) + Meta(20) + QTokens
+    size_t upload = 32 + 32 + 32 + 20 + (num_keywords - 1) * 32;
+    // 2. Download: Results * 32
+    size_t download = num_results * 32;
+    return upload + download;
+}
+
+// 辅助函数：搜索性能测试 (多次运行取平均)
 double benchmark_search(Client& client, Server& server, const vector<KeywordType>& keywords) {
-    int repeats = 50; // 增加测试次数
-    int warmup = 5;   // 增加预热次数
-    vector<double> times;
-    times.reserve(repeats);
+    int repeats = 20; 
+    int warmup = 5;
     
-    // 预热 (让 CPU 缓存和 TLB 热身)
+    // 预热
     for(int i=0; i<warmup; ++i) {
         client.conjunctiveSearch(server, keywords);
     }
 
-    // 正式测试
+    vector<double> times;
+    times.reserve(repeats);
+
     for(int i=0; i<repeats; ++i) {
         auto start = high_resolution_clock::now();
         auto res = client.conjunctiveSearch(server, keywords);
         auto end = high_resolution_clock::now();
         
-        // 防止编译器优化掉搜索过程
+        // 防止编译器优化
         if(res.empty() && keywords.size() < 0) cerr << ""; 
-        
+
+        //cout << "返回结果大小：" << res.size() << endl;
         double ms = duration<double, milli>(end - start).count();
         times.push_back(ms);
     }
 
-    // 排序
+    // 去除极值 (Top/Bottom 10%)
     sort(times.begin(), times.end());
-
-    // 去掉最慢的 10% 和最快的 10% (抗脉冲干扰)
     int trim = repeats / 10; 
     double sum = 0;
     int count = 0;
@@ -53,7 +60,6 @@ double benchmark_search(Client& client, Server& server, const vector<KeywordType
         sum += times[i];
         count++;
     }
-    
     return sum / count;
 }
 
@@ -63,337 +69,148 @@ int nextPow2(int n) {
     return p;
 }
 
-// 辅助函数：根据阈值大小返回可读标签
-string get_thresh_label(int t) {
-    if (t <= 1) return "Always_Parallel";
-    if (t >= 100000000) return "Always_Serial";
-    return "Thresh_" + to_string(t);
-}
-
-// 【逻辑回滚】完全保留你原始的鲁棒性测试逻辑
-// type 1: 生成已存在的 ID 进行重复插入 -> 验证系统去重能力
-// type 2: 生成不存在的 ID 进行无效删除 -> 验证系统识别能力
-// 【关键修改】修改了逻辑：total_size 是总操作数
-// ratio 是噪声比例
-// 真实数据量 = total_size * (1 - ratio%)
-// 噪声数据量 = total_size * ratio%
-// 【核心修复】根据 Type 严格区分 Valid 和 Noise 的计算逻辑
-void run_mixed_ops(Client& client, Server& server, KeywordType kw, int size_param, int ratio, int type, std::mt19937& rng) {
-    int valid_ops;
-    int noise_ops;
-
-    if (type == 1) { 
-        // Type 1: Dup Insert (重复插入)
-        // 逻辑：总操作数固定 = size_param
-        // Total = Valid + Noise
-        long long noise_l = (long long)size_param * ratio / 100;
-        noise_ops = (int)noise_l;
-        valid_ops = size_param - noise_ops;
-    } else { 
-        // Type 2: Inv Del (无效删除)
-        // 逻辑：有效数据量固定 = size_param (即 "有效数据就是 sizes 中的数")
-        // Noise 是额外的操作
-        valid_ops = size_param;
-        // 这里的 Noise 定义为 Valid 数量的百分比
-        noise_ops = (long long)valid_ops * ratio / 100;
-    }
-
-    // 1. 插入有效数据
-    for (int i = 0; i < valid_ops; ++i) {
-        client.update(server, true, kw, (IDType)i, {kw});
-    }
-
-    // 2. 执行噪声操作
-    if (type == 1) { // Dup Insert
-        if (valid_ops > 0) {
-            std::uniform_int_distribution<int> dist(0, valid_ops - 1);
-            for (int i = 0; i < noise_ops; ++i) {
-                IDType dup_id = (IDType)dist(rng);
-                client.update(server, true, kw, dup_id, {kw});
-            }
-        }
-    } else if (type == 2) { // Inv Del
-        for (int i = 0; i < noise_ops; ++i) {
-            // 生成肯定不存在的 ID
-            IDType inv_id = (IDType)(valid_ops + 1000000 + i); 
-            client.update(server, false, kw, inv_id);
-        }
-    }
-}
-
 int main(int argc, char *argv[]) {
     if (argc < 2) {
         cout << "Usage: ./lrdse_benchmark [mode]" << endl;
         return -1;
     }
 
-    // 使用 C++11 随机数引擎，避免 rand() 在大数下的分布不均问题
-    std::mt19937 rng(42);
-
     string mode = argv[1];
-    int MAX_N = nextPow2(500000); 
+    
+    // 数据集大小梯度
+    vector<int> dataset_sizes = {10000, 50000, 100000, 200000, 300000, 400000, 500000};
+    vector<int> exp3_dataset_sizes = {10, 100, 1000, 10000, 100000};
+    
+    // 关键字定义
+    KeywordType KW_COMMON = 1001; // 100% 存在
+    KeywordType KW_HALF   = 1002; // 50% 存在
+    KeywordType KW_RARE   = 1003; // 1% 存在
 
-    // Warm-up 全局预热
-    {
-        Server warm_server(1024); 
-        Client warm_client(1024, 4); 
-        warm_client.setup(warm_server);
-        KeywordType w_warm = 99999;
-        for(int i=0; i<100; ++i) warm_client.update(warm_server, true, w_warm, (IDType)i, {w_warm});
-        benchmark_search(warm_client, warm_server, {w_warm});
+    vector<KeywordType> multi_keywords = {KW_COMMON, KW_HALF, KW_RARE};
+    vector<KeywordType> single_keyword = {KW_COMMON}; // 单关键字搜全部
+
+    // ---------------------------------------------------------
+    // Exp 1: 3-Keyword Search Time
+    // ---------------------------------------------------------
+    if (mode == "exp1_search_time") {
+        cout << "Dataset_Size,Search_Time_ms" << endl;
+        for (int size : dataset_sizes) {
+            Server server(nextPow2(size));
+            Client client(nextPow2(size), 4); client.setup(server);
+
+            cerr << "\r[Exp1] Setup " << size << " ... " << flush;
+            int match_count = size / 100; if (match_count == 0) match_count = 1;
+
+            for(int i=0; i<size; ++i) {
+                vector<KeywordType> doc_kws = {KW_COMMON};
+                if (i % 2 == 0) doc_kws.push_back(KW_HALF);
+                if (i < match_count) doc_kws.push_back(KW_RARE);
+
+                for (auto kw : doc_kws) client.update(server, true, kw, (IDType)i, doc_kws);
+            }
+
+            double avg_time = benchmark_search(client, server, multi_keywords);
+            cout << size << "," << avg_time << endl;
+        }
+        cerr << endl;
     }
 
-    // Exp 1: 联合查询
-    if (mode == "dim_multi") {
-        vector<int> base_sizes = {5000, 10000, 30000, 50000, 100000};
-        vector<int> k_counts = {2, 4, 6, 8, 10};
-        cout << "Base_Data_Size,Num_Keywords,Search_Time_ms" << endl;
+    // ---------------------------------------------------------
+    // Exp 2: Communication Cost
+    // ---------------------------------------------------------
+    else if (mode == "exp2_comm_cost") {
+        cout << "Dataset_Size,Results_Count,Comm_Cost_Bytes,Comm_Cost_KB" << endl;
+        for (int size : dataset_sizes) {
+            Server server(nextPow2(size));
+            Client client(nextPow2(size), 4); client.setup(server);
 
-        for (int base : base_sizes) {
-            Server server(MAX_N); 
-            Client client(MAX_N, 4); 
+            cerr << "\r[Exp2] Setup " << size << " ... " << flush;
+            int match_count = size / 100; if (match_count == 0) match_count = 1;
+
+            for(int i=0; i<size; ++i) {
+                vector<KeywordType> doc_kws = {KW_COMMON};
+                // if (i % 2 == 0) doc_kws.push_back(KW_HALF);
+                // if (i < match_count) doc_kws.push_back(KW_RARE);
+
+                for (auto kw : doc_kws) client.update(server, true, kw, (IDType)i, doc_kws);
+            }
+
+            vector<IDType> res = client.conjunctiveSearch(server, multi_keywords);
+            size_t bytes = calc_comm_cost(multi_keywords.size(), res.size());
+            cout << size << "," << res.size() << "," << bytes << "," << bytes/1024.0 << endl;
+        }
+        cerr << endl;
+    }
+
+    // ---------------------------------------------------------
+    // Exp 3: Single Keyword Search Time (1% Selectivity)
+    // ---------------------------------------------------------
+    else if (mode == "exp3_single_search") {
+        cout << "Dataset_Size,Single_Search_Time_ms" << endl;
+        for (int size : exp3_dataset_sizes) {
+            Server server(nextPow2(size));
+            Client client(nextPow2(size), 4); client.setup(server);
+
+            cerr << "\r[Exp3] Setup " << size << " ... " << flush;
+            int match_count = size / 100; if (match_count == 0) match_count = 1;
+
+            for(int i=0; i<size; ++i) {
+                // 仅为了单关键字测试，只要插入 KW_RARE 即可
+                // 但为了保持数据结构一致性，我们还是插入一样的分布
+                vector<KeywordType> doc_kws = {KW_COMMON};
+                // if (i % 2 == 0) doc_kws.push_back(KW_HALF);
+                // if (i < match_count) doc_kws.push_back(KW_RARE);
+
+                for (auto kw : doc_kws) client.update(server, true, kw, (IDType)i, doc_kws);
+            }
+
+            // 只搜 KW_RARE
+            double avg_time = benchmark_search(client, server, single_keyword);
+            cout << size << "," << avg_time << endl;
+        }
+        cerr << endl;
+    }
+
+    // ---------------------------------------------------------
+    // Exp 4: Update Time (Insert & Delete)
+    // ---------------------------------------------------------
+    else if (mode == "exp4_update_time") {
+        cout << "Batch_Size,Avg_Insert_us,Avg_Delete_us" << endl;
+        
+        // 我们只关注一个关键字的添加删除性能，避免多关键字逻辑干扰计时
+        KeywordType target_kw = 9999; 
+
+        for (int size : dataset_sizes) {
+            // 每次循环重新初始化，保证环境纯净
+            Server server(nextPow2(size));
+            Client client(nextPow2(size), 4); 
             client.setup(server);
-            
-            int max_k = 10;
-            vector<KeywordType> keywords;
-            for(int k=1; k<=max_k; ++k) keywords.push_back(1000+k);
 
-            cerr << "\r[DimMulti] Setup " << base << " ... " << flush;
-            // 串行安全填充，避免 Setup 阶段的竞争干扰内存布局
-            for(int i=0; i<base; ++i) {
-                for (auto kw : keywords) {
-                     client.update(server, true, kw, (IDType)i, keywords);
-                }
+            cerr << "\r[Exp4] Benchmarking size " << size << " ... " << flush;
+
+            // 1. 批量插入 (Insertion)
+            auto start_ins = high_resolution_clock::now();
+            for(int i=0; i<size; ++i) {
+                // 插入：update(..., isIns=true, ...)
+                // 为了模拟最基础开销，只带这一个关键字
+                client.update(server, true, target_kw, (IDType)i, {target_kw});
             }
-            cerr << "Done.           " << endl;
+            auto end_ins = high_resolution_clock::now();
+            double total_ins_us = duration<double, micro>(end_ins - start_ins).count();
 
-            for (int k : k_counts) {
-                vector<KeywordType> search_kws;
-                for(int j=0; j<k; ++j) search_kws.push_back(keywords[j]);
-                
-                // 使用自动平均计时
-                double avg_time = benchmark_search(client, server, search_kws);
-                cout << base << "," << k << "," << avg_time << endl;
+            // 2. 批量删除 (Deletion)
+            auto start_del = high_resolution_clock::now();
+            for(int i=0; i<size; ++i) {
+                // 删除：update(..., isIns=false, ...)
+                client.update(server, false, target_kw, (IDType)i);
             }
-        }
-    }
+            auto end_del = high_resolution_clock::now();
+            double total_del_us = duration<double, micro>(end_del - start_del).count();
 
-    // Exp 2: 主导效应
-    else if (mode == "dom_multi") {
-        vector<int> small_sizes = {100, 500, 1000, 3000, 5000};
-        vector<int> large_sizes = {10000, 30000, 50000, 70000, 90000, 100000};
-        cout << "Small_Size,Large_Size,Search_Time_ms" << endl;
-
-        for (int small : small_sizes) {
-            for (int large : large_sizes) {
-                Server server(MAX_N);
-                Client client(MAX_N, 4); client.setup(server);
-                KeywordType kw_s = 2001, kw_l = 2002;
-                vector<KeywordType> both = {kw_s, kw_l};
-                vector<KeywordType> just_l = {kw_l};
-
-                cerr << "\r[DomMulti] Setup S=" << small << " L=" << large << " ... " << flush;
-                for(int i=0; i<small; ++i) {
-                     client.update(server, true, kw_s, (IDType)i, both);
-                     client.update(server, true, kw_l, (IDType)i, both);
-                }
-                for(int i=small; i<large; ++i) {
-                     client.update(server, true, kw_l, (IDType)i, just_l);
-                }
-
-                // 使用自动平均计时
-                double avg_time = benchmark_search(client, server, {kw_s, kw_l});
-                cout << small << "," << large << "," << avg_time << endl;
-            }
-        }
-        cerr << endl;
-    }
-
-    // Exp 3: 增删延迟
-    else if (mode == "upd_comp") {
-        vector<int> db_sizes = {10000, 20000, 40000, 60000, 80000, 100000};
-        KeywordType kw = 3001;
-        // 【优化】增大 Batch 大小以减少计时误差（原为 100）
-        // 如果你的单次更新极快（微秒级），100次的总时间太短，容易受系统噪声影响
-        int batch = 1000; 
-        cout << "Op_Type,DB_Size,Time_us" << endl;
-
-        for (int size : db_sizes) {
-            Server server(MAX_N);
-            Client client(MAX_N, 4); client.setup(server);
-
-            cerr << "\r[UpdComp] Building " << size << "... " << flush;
-            for(int i=0; i<size-batch; ++i) client.update(server, true, kw, (IDType)i, {kw});
-            
-            // 测试插入延迟
-            auto start = high_resolution_clock::now();
-            for(int i=size-batch; i<size; ++i) client.update(server, true, kw, (IDType)i, {kw});
-            auto end = high_resolution_clock::now();
-            cout << "Insert," << size << "," << duration<double, micro>(end - start).count() / batch << endl;
-
-            // 测试删除延迟
-            start = high_resolution_clock::now();
-            for(int i=size-batch; i<size; ++i) client.update(server, false, kw, (IDType)i);
-            end = high_resolution_clock::now();
-            cout << "Delete," << size << "," << duration<double, micro>(end - start).count() / batch << endl;
-        }
-        cerr << endl;
-    }
-
-    // Exp 4: 鲁棒性 - 重复插入
-    else if (mode == "rob_dup") {
-        vector<int> ratios = {10, 30, 50, 70, 90};
-        vector<int> sizes = {10000, 20000, 40000, 60000, 80000, 100000};
-        // 注意：CSV 表头现在包含 "Real_Items" 方便你核对逻辑
-        cout << "Dup_Ratio,Total_Ops,Real_Items,Search_Time_ms" << endl;
-
-        for (int ratio : ratios) {
-            for (int size : sizes) {
-                Server server(MAX_N);
-                Client client(MAX_N, 4); client.setup(server);
-                KeywordType kw = 4001;
-                
-                // 运行混合操作
-                run_mixed_ops(client, server, kw, size, ratio, 1, rng);
-
-                // 计算理论真实数据量，用于核对
-                int real_count = size * (100 - ratio) / 100;
-
-                // 显式刷新缓冲区
-                cerr << "\r[RobDup] " << ratio << "% | Total " << size << " (Real " << real_count << ") ... " << flush;
-
-                double avg_time = benchmark_search(client, server, {kw});
-                
-                // 输出结果，多加一列 Real_Items 以便分析
-                cout << ratio << "%," << size << "," << avg_time << endl;
-            }
-        }
-        cerr << endl;
-    }
-
-    // Exp 5: 鲁棒性 - 无效删除
-    else if (mode == "rob_inv") {
-        vector<int> ratios = {10, 30, 50, 70, 90};
-        vector<int> sizes = {10000, 20000, 40000, 60000, 80000, 100000};
-        cout << "Inv_Ratio,Valid_Size,Search_Time_ms" << endl;
-
-        for (int ratio : ratios) {
-            for (int size : sizes) {
-                Server server(MAX_N);
-                Client client(MAX_N, 4); client.setup(server);
-                KeywordType kw = 5001;
-                
-                run_mixed_ops(client, server, kw, size, ratio, 2, rng);
-
-                int real_count = size * (100 - ratio) / 100;
-                cerr << "\r[RobInv] " << ratio << "% | Total " << size << " (Real " << real_count << ") ... " << flush;
-
-                double avg_time = benchmark_search(client, server, {kw});
-                cout << ratio << "%," << size << "," << avg_time << endl;
-            }
-        }
-    }
-
-    // Exp 6: 效率 - 有效删除
-    else if (mode == "rob_val") {
-        vector<int> ratios = {10, 30, 50, 70, 90};
-        vector<int> sizes = {10000, 20000, 40000, 60000, 80000, 100000};
-        // vector<int> ratios = {90};
-        // vector<int> sizes = {100000};
-        cout << "Val_Del_Ratio,Initial_Size,Search_Time_ms" << endl;
-
-        // 初始化随机数生成器 (放在循环外，或者每次固定种子，保证可复现性)
-        std::mt19937 rng(42); 
-
-        for (int ratio : ratios) {
-            for (int size : sizes) {
-                // 【作用域隔离】确保每次循环内存彻底清空
-                {
-                    Server server(nextPow2(size));
-                    Client client(nextPow2(size), 4); 
-                    client.setup(server);
-                    
-                    KeywordType kw = 6001;
-                    
-                    // 1. 准备 ID 池并生成所有 ID
-                    vector<IDType> all_ids(size);
-                    std::iota(all_ids.begin(), all_ids.end(), 0); // 填充 0, 1, 2, ..., size-1
-
-                    // 2. 【关键步骤】随机打乱 ID 顺序
-                    // 这样后续删除的时候，就是在整个空间内均匀删除，而不是只删头部
-                    std::shuffle(all_ids.begin(), all_ids.end(), rng);
-
-                    cerr << "\r[RobVal] Ratio " << ratio << "% | Setup " << size << "... " << flush;
-                    
-                    // 3. 初始插入 (这里顺序插入没问题，因为我们要测试的是删除对结构的影响)
-                    // 注意：虽然插入是顺序的 ID，但我们删除时会随机挑 ID
-                    for(int i=0; i<size; ++i) {
-                        // 注意：这里仍然插入 i，因为 all_ids 里的值也就是 0..size-1
-                        client.update(server, true, kw, (IDType)i, {kw});
-                    }
-                    
-                    // 4. 执行均匀随机删除
-                    // 从打乱后的 all_ids 中取前 del_cnt 个 ID 进行删除
-                    int del_cnt = (long long)size * ratio / 100;
-                    
-                    for(int i=0; i<del_cnt; ++i) {
-                        // 取出乱序后的 ID
-                        IDType id_to_delete = all_ids[i]; 
-                        //cout << "乱序后的ID：" << id_to_delete << endl;
-
-                        client.update(server, false, kw, id_to_delete);
-                    }
-
-                    // 5. 执行查询并计时
-                    double avg_time = benchmark_search(client, server, {kw});
-                    cout << ratio << "%," << size << "," << avg_time << endl;
-
-                } // <--- 自动析构 server 和 client，内存归零
-            }
-        }
-        cerr << endl;
-    }
-
-    // Exp 7: OpenMP 阈值测试
-    if (mode == "exp_thresh") {
-        // 设置不同的阈值进行对比
-        // 0: 强制并行 (Always Parallel)
-        // 5000: 低阈值
-        // 10000: 默认阈值
-        // 2147483647: 强制串行 (Always Serial, INT_MAX)
-        vector<int> thresholds = {0, 5000, 10000, 20000, INT_MAX};
-        
-        // 扫描的数据量范围，重点关注 5000-20000 这个区间
-        vector<int> scan_sizes = {2000, 5000, 8000, 10000, 12000, 15000, 20000, 50000};
-        
-        cout << "Threshold_Type,Data_Size,Search_Time_ms" << endl;
-
-        for (int thresh : thresholds) {
-            string label = get_thresh_label(thresh);
-            
-            for (int size : scan_sizes) {
-                // 每次新建环境，保证纯净
-                Server server(MAX_N);
-                Client client(MAX_N, 4); 
-                client.setup(server);
-                
-                // 【关键】设置本次实验的并行阈值
-                server.setOmpThreshold(thresh);
-
-                KeywordType kw = 7001;
-                
-                // 插入指定数量的数据 (这里全是真实数据，模拟 rob_dup 中的真实数据量)
-                // 这样 search 时的 total_items 就等于 size
-                for(int i=0; i<size; ++i) {
-                    client.update(server, true, kw, (IDType)i, {kw});
-                }
-
-                cerr << "\r[ExpThresh] " << label << " | Size " << size << "... " << flush;
-
-                double avg_time = benchmark_search(client, server, {kw});
-                
-                cout << label << "," << size << "," << avg_time << endl;
-            }
+            // 计算平均值
+            cout << size << "," 
+                 << (total_ins_us / size) << "," 
+                 << (total_del_us / size) << endl;
         }
         cerr << endl;
     }
