@@ -53,23 +53,23 @@ echo ""
 # echo "   [Done] Saved to $CSV2"
 # echo ""
 
-# ---------------------------------------------------------
-# Exp 3: 单关键字搜索时间
-# ---------------------------------------------------------
-echo ">>> Running Exp 3: Single Keyword Search Time..."
-CSV3="exp3_single_search.csv"
-$RUN_CMD exp3_single_search > $CSV3
-echo "   [Done] Saved to $CSV3"
-echo ""
-
 # # ---------------------------------------------------------
-# # Exp 4: 更新时间 (Insert/Delete)
+# # Exp 3: 单关键字搜索时间
 # # ---------------------------------------------------------
-# echo ">>> Running Exp 4: Update Latency (Avg us/op)..."
-# CSV4="exp4_update_time.csv"
-# $RUN_CMD exp4_update_time > $CSV4
-# echo "   [Done] Saved to $CSV4"
+# echo ">>> Running Exp 3: Single Keyword Search Time..."
+# CSV3="exp3_single_search.csv"
+# $RUN_CMD exp3_single_search > $CSV3
+# echo "   [Done] Saved to $CSV3"
 # echo ""
+
+# ---------------------------------------------------------
+# Exp 4: 更新时间 (Insert/Delete)
+# ---------------------------------------------------------
+echo ">>> Running Exp 4: Update Latency (Avg us/op)..."
+CSV4="exp4_update_time.csv"
+$RUN_CMD exp4_update_time > $CSV4
+echo "   [Done] Saved to $CSV4"
+echo ""
 
 echo "========================================================="
 echo "All experiments finished."

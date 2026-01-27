@@ -175,7 +175,7 @@ int main(int argc, char *argv[]) {
     // Exp 4: Update Time (Insert & Delete)
     // ---------------------------------------------------------
     else if (mode == "exp4_update_time") {
-        cout << "Batch_Size,Avg_Insert_us,Avg_Delete_us" << endl;
+        cout << "Batch_Size,Avg_Insert_ms,Avg_Delete_ms" << endl;
         
         // 我们只关注一个关键字的添加删除性能，避免多关键字逻辑干扰计时
         KeywordType target_kw = 9999; 
@@ -196,7 +196,7 @@ int main(int argc, char *argv[]) {
                 client.update(server, true, target_kw, (IDType)i, {target_kw});
             }
             auto end_ins = high_resolution_clock::now();
-            double total_ins_us = duration<double, micro>(end_ins - start_ins).count();
+            double total_ins_ms = duration<double, milli>(end_ins - start_ins).count();
 
             // 2. 批量删除 (Deletion)
             auto start_del = high_resolution_clock::now();
@@ -205,12 +205,12 @@ int main(int argc, char *argv[]) {
                 client.update(server, false, target_kw, (IDType)i);
             }
             auto end_del = high_resolution_clock::now();
-            double total_del_us = duration<double, micro>(end_del - start_del).count();
+            double total_del_ms = duration<double, milli>(end_del - start_del).count();
 
             // 计算平均值
             cout << size << "," 
-                 << (total_ins_us / size) << "," 
-                 << (total_del_us / size) << endl;
+                 << (total_ins_ms) << "," 
+                 << (total_del_ms) << endl;
         }
         cerr << endl;
     }
